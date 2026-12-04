@@ -2,7 +2,8 @@
 
 const Homey = require('homey');
 const ApiHelper = require('../../lib/api-helper');
-const cron = require('node-cron');
+
+const REFRESH_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 module.exports = class MyDevice extends Homey.Device {
 
@@ -57,16 +58,76 @@ module.exports = class MyDevice extends Homey.Device {
       });
     }
 
-    const settings = await this.getSettings();
-    await this.updateFractions(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
-    await this.processMinRenovasjonResponse(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
-    
-    // Setup daily cron job for updates
-    await this.setupDailyCronJob();
+    // Initial fetch and token update
+    await this.refresh();
 
-    // Initial token update
-    await this.updateWasteTypeToken();
-    await this.updateIndividualWasteTokens();
+    // Check every hour: fetch new data once per day (retrying every hour until it
+    // succeeds) and recalculate "days until pickup" from the cached calendar.
+    this.refreshInterval = this.homey.setInterval(() => {
+      this.refresh().catch(error => this.error('Hourly refresh failed:', error));
+    }, REFRESH_INTERVAL_MS);
+  }
+
+  /**
+   * onUninit is called when the app is stopped or the device is being re-initialised.
+   */
+  async onUninit() {
+    this.stopRefreshInterval();
+  }
+
+  stopRefreshInterval() {
+    if (this.refreshInterval) {
+      this.homey.clearInterval(this.refreshInterval);
+      this.refreshInterval = null;
+    }
+  }
+
+  /**
+   * Returns today's date as YYYY-MM-DD in the Homey's own time zone.
+   */
+  getTodayKey() {
+    let timeZone = 'Europe/Oslo';
+    try {
+      timeZone = this.homey.clock.getTimezone() || timeZone;
+    } catch (error) {}
+    return new Intl.DateTimeFormat('sv-SE', { timeZone }).format(new Date());
+  }
+
+  /**
+   * Fetches new data from MinRenovasjon if it has not been fetched successfully today,
+   * then always recalculates capabilities and tokens from the cached calendar so that
+   * values such as "days until pickup" stay correct even if the API is unavailable.
+   * Settings are read on every run so address changes are picked up.
+   */
+  async refresh() {
+    if (this.refreshing) {
+      return;
+    }
+    this.refreshing = true;
+
+    try {
+      const today = this.getTodayKey();
+
+      if (this.lastSuccessfulFetch !== today) {
+        const settings = this.getSettings();
+        await this.updateFractions(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
+        const fetched = await this.processMinRenovasjonResponse(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
+
+        if (fetched) {
+          this.lastSuccessfulFetch = today;
+          this.log(`Waste calendar updated for ${today}`);
+        } else {
+          this.log('Could not fetch waste calendar, will retry in an hour');
+        }
+      }
+
+      // Recalculate from cached data (also covers the case where the fetch failed)
+      await this.applyCalendarData();
+      await this.updateWasteTypeToken();
+      await this.updateIndividualWasteTokens();
+    } finally {
+      this.refreshing = false;
+    }
   }
 
   /**
@@ -150,12 +211,8 @@ module.exports = class MyDevice extends Homey.Device {
   async onDeleted() {
     this.log('MinRenovasjon has been deleted');
     
-    // Stop cron job when device is deleted
-    if (this.cronJob) {
-      this.cronJob.stop();
-      this.cronJob.destroy();
-      this.log('Cron job stopped and destroyed');
-    }
+    // Stop the refresh interval when the device is deleted
+    this.stopRefreshInterval();
     
     // Cleanup device-specific tokens
     if (this.wasteTypeToken) {
@@ -174,35 +231,6 @@ module.exports = class MyDevice extends Homey.Device {
         }
       }
     }
-  }
-
-  async setupDailyCronJob() {
-    const settings = await this.getSettings();
-
-    // Schedule task to run every day at 03:00
-    this.cronJob = cron.schedule('0 3 * * *', async () => {
-      this.log('Running daily update at 03:00...');
-      
-      try {
-        
-        // Update fractions and waste data
-        await this.updateFractions(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
-        await this.processMinRenovasjonResponse(settings.countyId, settings.streetName, settings.addressCode, settings.houseNumber);
-        
-        // Update wasteType token for tomorrow's pickup
-        await this.updateWasteTypeToken();
-        await this.updateIndividualWasteTokens();
-        
-        this.log('Daily update completed successfully');
-      } catch (error) {
-        this.error('Daily update failed:', error);
-      }
-    }, {
-      scheduled: true,
-      timezone: "Europe/Oslo"
-    });
-    
-    this.log('Daily cron job scheduled for 03:00 (Europe/Oslo timezone) for address: ' + settings.streetName + ' ' + settings.houseNumber);
   }
 
   async processMinRenovasjonResponse(countyID, streetName, streetCode, houseNumber) {
@@ -228,13 +256,35 @@ module.exports = class MyDevice extends Homey.Device {
       
       if (!data || data.length === 0) {
         this.log('No calendar data found');
-        return;
+        return false;
       }
-      
 
-    
+      // Cache the raw calendar so it can be re-evaluated every hour without a new API call
+      this.calendarData = data;
+      return true;
+    } catch (error) {
+      if (error.response) {
+          // Feil i API-responsen
+          this.error(this.homey.__('device.error.no_calendar'));
+        } else {
+          // Annen feil
+          this.error(this.homey.__('device.error.general'), error.message);
+        }
+      return false;
+    }
+  }
 
+  /**
+   * Updates wasteData, capabilities and next pickup values from the cached calendar.
+   * Past dates are skipped, so this gives correct values every day without a new fetch.
+   */
+  async applyCalendarData() {
+    const data = this.calendarData;
+    if (!data || data.length === 0 || !this.fractions) {
+      return;
+    }
 
+    try {
       const wasteData = {};
       const today = new Date();
       today.setHours(0, 0, 0, 0); // Reset time to start of day
@@ -307,23 +357,8 @@ module.exports = class MyDevice extends Homey.Device {
         await this.updateNextPickupDate(settings);
         await this.updateNextPickupType(settings);
 
-      // const groupedWasteInfo = await this.groupSimilarWasteTypes(wasteData);
-      // const nextDateByWasteType = await this.getNextDateByWasteType(groupedWasteInfo);
-      // const wasteTypesByDays = await this.getWasteTypesByDays(nextDateByWasteType);
-      // await this.updateWasteTypes(nextDateByWasteType);
-      // this.updateMeasureNextWasteDaysLeft(wasteTypesByDays);
-      // //this.log(groupedWasteInfo);
-      // await this.setDeviceStore(wasteTypesByDays);
-      return;
-      // return groupedWasteInfo;
     } catch (error) {
-      if (error.response) {
-          // Feil i API-responsen
-          this.error(this.homey.__('device.error.no_calendar'));
-        } else {
-          // Annen feil
-          this.error(this.homey.__('device.error.general'), error.message);
-        }
+      this.error('Failed to apply waste calendar:', error);
     }
   }
 
