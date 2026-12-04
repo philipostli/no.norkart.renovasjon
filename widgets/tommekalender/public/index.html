@@ -28,6 +28,14 @@
         
         // Refresh data every 5 minutes
         setInterval(() => loadWasteData(Homey), 5 * 60 * 1000);
+
+        // Timers are paused while the dashboard/app is in the background,
+        // so reload as soon as the widget becomes visible again
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            loadWasteData(Homey);
+          }
+        });
         
         Homey.ready();
       }

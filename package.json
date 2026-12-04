@@ -9,9 +9,6 @@
     "publish": "homey app publish",
     "test": "node test/test-capability-mapping.js"
   },
-  "dependencies": {
-    "node-cron": "^3.0.3"
-  },
   "devDependencies": {
     "@types/homey": "npm:homey-apps-sdk-v3-types@^0.3.12"
   }
